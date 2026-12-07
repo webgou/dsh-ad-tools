@@ -28,7 +28,7 @@ in the panel's Settings — no more editing `.env.local`.
 | Monitor | `盯盘.mjs` |
 | Retention | `创角次留.mjs` |
 | Registrations | `注册留存.mjs` |
-| Creatives | `创意数据.mjs` |
+| Creatives | `创意数据.mjs` (status toggle, pause advice, three rankings) |
 | Weekly | `周报生成器.mjs` |
 | Break-even bid | `保本出价.mjs` |
 | Unit LTV | `单元LTV判定.mjs` |
@@ -93,6 +93,7 @@ index.js -> lib/*.js
    │                     last stdout line -> lib/report.js -> one uniform report model
    ├─ Griffin: POST <grafana>/login -> /api/ds/query (the six SQL modules verbatim)
    ├─ creative preview: dynamic_creatives/get -> videos|images/get (10 min cache)
+   ├─ creative status: POST dynamic-creative update -> configured_status (MKT API Key, no user_token)
    ├─ AI 分析: ai/chat serializes panel data → key set + non-default URL/model:
    │            direct POST <deepseekApiBase>/chat/completions; otherwise DSH built-in
    │            LLM (deepseek-flash), falling back to default official direct when no

@@ -18,7 +18,10 @@ import { DEFAULTS, publicConfig, saveConfig, settings } from './lib/config.js'
 import { MODULE_LIST, customSql, report as griffinReport, testConnection } from './lib/griffin.js'
 import { registerModelTools, rememberReport } from './lib/model-tools.js'
 import { normalize } from './lib/report.js'
-import { TOOLS, assetPreview, killAll, listAccounts, runByKey, status, weeklyMarkdown, todayCST, shiftDay } from './lib/tools.js'
+import {
+  TOOLS, assetPreview, killAll, listAccounts, runByKey, setCreativeStatus,
+  status, weeklyMarkdown, todayCST, shiftDay,
+} from './lib/tools.js'
 
 export const name = 'ad-tools'
 
@@ -178,6 +181,15 @@ async function handleAsset(request) {
   }
 }
 
+async function handleCreativeStatus(request) {
+  const body = await readJson(request)
+  try {
+    return json(await setCreativeStatus(body))
+  } catch (err) {
+    return json({ ok: false, error: String(err?.message || err) })
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * 格里芬
  * ------------------------------------------------------------------ */
@@ -261,6 +273,7 @@ const ROUTES = [
   ['/api/ad-tools/run', handleRun, 'run'],
   ['/api/ad-tools/weekly-md', handleWeeklyMd, 'weekly markdown'],
   ['/api/ad-tools/asset', handleAsset, 'asset preview'],
+  ['/api/ad-tools/creative-status', handleCreativeStatus, 'creative status'],
   ['/api/ad-tools/griffin/test', handleGriffinTest, 'griffin test'],
   ['/api/ad-tools/griffin/report', handleGriffinReport, 'griffin report'],
   ['/api/ad-tools/griffin/sql', handleGriffinSql, 'griffin sql'],

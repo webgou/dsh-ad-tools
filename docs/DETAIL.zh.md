@@ -23,7 +23,7 @@
 | 盯盘 | `盯盘.mjs` | 在投单元的成本 / 次留 / 超标 / 告警 |
 | 创角次留 | `创角次留.mjs` | 逐日 / 版位 / 素材，次留按注册日归属 |
 | 注册留存 | `注册留存.mjs` | 注册成本与后台口径次留 |
-| 创意数据 | `创意数据.mjs` | 计划 × 创意，含暂停建议与三张榜 |
+| 创意数据 | `创意数据.mjs` | 计划 × 创意，含状态开关、暂停建议与三张榜 |
 | 周报 | `周报生成器.mjs` | 四段固定模板，可导出 Markdown |
 | 保本出价 | `保本出价.mjs` | 目标人群 LTV 上限 |
 | 单元LTV判定 | `单元LTV判定.mjs` | LTV ÷ CAC，加量 / 观察 / 停 |
@@ -80,6 +80,7 @@ Host 半（index.js → lib/*.js）
    │             stdout 最后一行 JSON → lib/report.js 归一 → 统一报告模型
    ├─ 格里芬：   POST <grafana>/login → /api/ds/query（六套报表 SQL 逐字照搬）
    ├─ 素材预览：dynamic_creatives/get → videos|images/get（10 分钟缓存）
+   ├─ 创意开关：POST 动态创意更新接口 → configured_status（MKT API Key，不需要 user_token）
    ├─ AI 分析：  ai/chat 把面板数据序列化成文本 → 配了 Key 且地址/模型非默认时
    │             直连 POST <deepseekApiBase>/chat/completions；否则走 DSH 内置 LLM（deepseek-flash），
    │             只在 DSH 没可用路由且配了 Key 时回退到默认官方直连
@@ -114,6 +115,10 @@ Host 半（index.js → lib/*.js）
 第 3 条是迁移兼容：老用户不填也能跑，填了就覆盖。插件**只读**这些文件，不复制、不改写，
 凭证也不会进插件目录或提交记录。密码 / 令牌永远不回显到浏览器，只看得到「已保存」。
 面板里留空 = 不改；要删已存的值，点「清除已存密码 / 令牌」再保存。
+
+创意开启 / 暂停额外使用腾讯营销 MKT API Key：优先 `MKT_API_KEY`，否则读取
+`~/.tencent-ads/credentials.json` 的 `apiKey`（与 `tencentads-cli` 一致）；普通 `access_token`
+只用于读报表 / 查状态，不用于这个写接口。
 
 ### 账户从哪来
 

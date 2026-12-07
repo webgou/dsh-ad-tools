@@ -159,6 +159,43 @@ const allCreatives = [];
 for (const u of unitList) for (const c of u.creatives) { c.unit = u.name; c.unitId = u.id; allCreatives.push(c); }
 const total = roll(allCreatives);
 
+// ── 创意投放状态：报表接口不返回 configured_status，单独查一次动态创意 ──
+//    状态是「客户设置状态」（开启/暂停），不是系统审核状态；开关按钮写回的也是它。
+const statusMap = new Map();
+let statusError = null;
+const statusLabel = (s) => s === "AD_STATUS_NORMAL" ? "投放中"
+  : s === "AD_STATUS_SUSPEND" ? "已暂停" : "状态未知";
+try {
+  const ids = [...new Set(allCreatives.map(c => String(c.id)))];
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const chunk = ids.slice(offset, offset + 100);
+    for (let page = 1; page <= 20; page++) {
+      const r = await fetch(`https://api.e.qq.com/v3.0/dynamic_creatives/get?${qs({
+        account_id: ACC,
+        fields: JSON.stringify(["dynamic_creative_id", "configured_status", "system_status"]),
+        filtering: JSON.stringify([{ field: "dynamic_creative_id", operator: "IN", values: chunk }]),
+        page: String(page), page_size: "100",
+      })}`).then(x => x.json());
+      if (r.code !== 0) throw new Error(`创意状态查询失败: ${r.code} ${r.message_cn || r.message}`);
+      const list = r.data?.list || [];
+      for (const x of list) {
+        statusMap.set(String(x.dynamic_creative_id), {
+          status: x.configured_status || null,
+          systemStatus: x.system_status || null,
+        });
+      }
+      if (list.length < 100) break;
+    }
+  }
+} catch (e) {
+  statusError = String((e && e.message) || e);
+}
+for (const c of allCreatives) {
+  const st = statusMap.get(String(c.id));
+  c.status = st?.status || null;
+  c.systemStatus = st?.systemStatus || null;
+}
+
 // ── 「继续 / 观察 / 暂停」建议 ──
 // 🔴 创意级**没有独立的充值归因**（钱只归到单元），所以不能算 LTV÷CAC。
 //    退而用两把可比的尺子，都跟【账户均值】比（绝对保本线 0.23 元/创角在创意级必然达不到，比了全是暂停）：
@@ -234,11 +271,11 @@ for (const u of unitList) {
     + `次留 ${u.rt} 人｜次留率 注册口径 ${pc(u.retRateReg, 2)}（分母 ${u.reg}）/ 创角口径 ${pc(u.retRate)}（分母 ${u.cr}）`
     + `｜次留成本 ${m2(u.rtCost)}`);
   const W = Math.max(18, ...u.creatives.map(c => dw(c.name)));
-  L("  " + padE("创意名", W) + "  " + padS("消耗", 9) + padS("曝光", 7) + padS("点击", 6)
+  L("  " + padE("创意名", W) + "  " + padS("状态", 8) + padS("消耗", 9) + padS("曝光", 7) + padS("点击", 6)
     + padS("CTR", 7) + padS("注册", 6) + padS("创角", 6) + padS("创角率", 8) + padS("创角成本", 10)
     + padS("次留", 6) + padS("次留率(注册口径)", 18) + padS("次留率(创角口径)", 18) + padS("次留成本", 10) + "  " + padE("建议", 12));
   for (const c of u.creatives) {
-    L("  " + padE(c.name, W) + "  " + padS(c.cost.toFixed(2), 9) + padS(String(c.imp), 7) + padS(String(c.clk), 6)
+    L("  " + padE(c.name, W) + "  " + padS(statusLabel(c.status), 8) + padS(c.cost.toFixed(2), 9) + padS(String(c.imp), 7) + padS(String(c.clk), 6)
       + padS(pc(c.ctr), 7) + padS(String(c.reg), 6) + padS(String(c.cr), 6) + padS(pc(c.crRate), 8)
       + padS(m2(c.crCost), 10) + padS(String(c.rt), 6) + padS(pc(c.retRateReg, 2), 18) + padS(pc(c.retRate), 18)
       + padS(m2(c.rtCost), 10) + "  " + padE(c.verdict, 12));
@@ -246,6 +283,7 @@ for (const u of unitList) {
 }
 
 L("\n" + RULE);
+if (statusError) L(`⚠️ 创意状态读取失败：${statusError}（状态列显示「状态未知」，开关不可用）`);
 L(`账户合计  消耗 ${m2(total.cost)}｜曝光 ${total.imp}｜点击 ${total.clk}｜CTR ${pc(total.ctr)}`
   + `｜注册 ${total.reg}｜创角 ${total.cr}｜创角率 ${pc(total.crRate)}｜创角成本 ${m2(total.crCost)}`);
 L(`          次留 ${total.rt} 人｜次留率 注册口径 ${pc(total.retRateReg, 2)}（分母 ${total.reg}）`
@@ -305,6 +343,7 @@ fs.writeFileSync(_j(TMP, `adgroup_creatives_${S0}_${E0}.txt`), out.join("\n"));
 const brief = (c) => ({
   id: c.id, name: c.name, unit: c.unit, unitId: c.unitId, cost: c.cost,
   reg: c.reg, cr: c.cr, rt: c.rt,
+  status: c.status, systemStatus: c.systemStatus,
   crCost: c.crCost, crCostRatio: c.crCostRatio ?? null,
   retRateReg: c.retRateReg,   // 注册口径（次留人数÷注册人数，广告后台）
   retRate: c.retRate,         // ★ 创角口径（次留人数÷创角人数，同队列）
@@ -316,6 +355,7 @@ if (JSON_OUT) OUT(JSON.stringify({
   kind: "creatives", start: S0, end: E0, retStart: RET_START, retEnd: RET_END,
   units: unitList,
   total,
+  statusError,
   denomRatio: total.reg / (total.cr || 1),   // 注册÷创角：解释两个次留率为何差这么多
   caliber: "次留按注册日归属（D 日队列的次留在 D+1 回传，与广告后台同日行一致）；retRateReg=次留人数÷注册人数（注册口径，后台）；retRate=次留人数÷创角人数（创角口径，权威）；rtCost=消耗[S,E]÷次留[S+1,E+1]",
   tailIsToday,

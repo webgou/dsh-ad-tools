@@ -121,6 +121,16 @@ window.__ModuleLoader__.load({
         elapsed: '耗时',
         asset: '素材预览',
         assetError: '素材打不开',
+        creativeOn: '投放中',
+        creativeOff: '已暂停',
+        creativeUnknown: '未知',
+        creativeEnable: '开启',
+        creativePause: '暂停',
+        creativeApplying: '处理中…',
+        creativeConfirmPause: '确认暂停创意「{name}」？暂停后会立即停止投放。',
+        creativePaused: '已暂停',
+        creativeEnabled: '已开启',
+        creativeActionFailed: '创意操作失败',
         close: '关闭',
         settingsHint: '凭证只写在本机配置文件里，不进插件目录、不进提交记录。',
         noToken: '未配置令牌',
@@ -244,6 +254,16 @@ window.__ModuleLoader__.load({
         elapsed: 'elapsed',
         asset: 'Creative preview',
         assetError: 'Cannot open this creative',
+        creativeOn: 'Active',
+        creativeOff: 'Paused',
+        creativeUnknown: 'Unknown',
+        creativeEnable: 'Enable',
+        creativePause: 'Pause',
+        creativeApplying: 'Applying…',
+        creativeConfirmPause: 'Pause creative “{name}”? Delivery stops immediately.',
+        creativePaused: 'paused',
+        creativeEnabled: 'enabled',
+        creativeActionFailed: 'Creative action failed',
         close: 'Close',
         settingsHint: 'Credentials are stored in your local config file only — never in the plugin folder or a commit.',
         noToken: 'No token',
@@ -379,6 +399,11 @@ window.__ModuleLoader__.load({
 .adp-link{border:none;background:transparent;color:var(--dsw-alias-state-business-primary,#247bbf);
   font:inherit;font-size:12px;padding:0;cursor:pointer;text-align:left;text-decoration:underline;
   text-decoration-style:dotted;text-underline-offset:2px;}
+.adp-row-action{padding:2px 8px;font-size:11px;line-height:16px;white-space:nowrap;}
+.adp-row-action-pause{color:#c93c37;border-color:rgba(201,60,55,.45);}
+.adp-row-action-play{color:#1a7f37;border-color:rgba(26,127,55,.45);}
+.adp-row-action-pause:hover{background:rgba(201,60,55,.08);}
+.adp-row-action-play:hover{background:rgba(26,127,55,.08);}
 .adp-note{font-size:11px;line-height:17px;color:var(--dsw-alias-label-caption,#888);margin-top:6px;white-space:pre-wrap;}
 .adp-notes{margin:0;padding-left:18px;font-size:12px;line-height:19px;}
 .adp-notes li{margin-bottom:3px;}
@@ -492,9 +517,18 @@ window.__ModuleLoader__.load({
       info: 'tone-info', dim: 'tone-dim', flat: 'tone-flat',
     }
     const toneClass = (tone) => (tone ? TONE_CLASS[tone] || '' : '')
-    const cellText = (c) => (c == null ? '' : typeof c === 'object' ? String(c.t ?? '') : String(c))
+    const cellText = (c) => {
+      if (c == null) return ''
+      if (typeof c !== 'object') return String(c)
+      if (Object.hasOwn(c, 'status')) {
+        return c.status === 'AD_STATUS_NORMAL' ? '投放中'
+          : c.status === 'AD_STATUS_SUSPEND' ? '已暂停' : '未知'
+      }
+      if (c.action) return ''
+      return String(c.t ?? '')
+    }
 
-    function Cell({ value, onAsset }) {
+    function Cell({ value, onAsset, onCreativeStatus, creativeBusy, t }) {
       if (value == null || value === '') return h('td', null, '')
       const c = typeof value === 'object' ? value : { t: String(value) }
       const cls = [toneClass(c.tone)]
@@ -504,7 +538,27 @@ window.__ModuleLoader__.load({
       if (typeof c.bar === 'number') {
         inner.push(h('span', { key: 'bar', className: 'adp-cellbar', style: { width: `${Math.max(0, Math.min(1, c.bar)) * 100}%` } }))
       }
-      if (c.link) {
+      if (Object.hasOwn(c, 'status')) {
+        const label = c.status === 'AD_STATUS_NORMAL' ? t('creativeOn')
+          : c.status === 'AD_STATUS_SUSPEND' ? t('creativeOff')
+            : t('creativeUnknown')
+        const tone = c.status === 'AD_STATUS_NORMAL' ? 'ok'
+          : c.status === 'AD_STATUS_SUSPEND' ? 'bad' : 'dim'
+        cls.push(toneClass(tone))
+        inner.push(h('span', { key: 't', className: 'adp-tag' }, label))
+      } else if (c.action) {
+        const action = c.action
+        const busy = Boolean(creativeBusy && creativeBusy[action.creativeId])
+        const pause = action.status === 'AD_STATUS_SUSPEND'
+        inner.push(h('button', {
+          key: 't',
+          type: 'button',
+          className: `adp-btn adp-row-action ${pause ? 'adp-row-action-pause' : 'adp-row-action-play'}`,
+          disabled: busy || !onCreativeStatus,
+          title: busy ? t('creativeApplying') : undefined,
+          onClick: () => onCreativeStatus && onCreativeStatus(action),
+        }, busy ? t('creativeApplying') : (pause ? t('creativePause') : t('creativeEnable'))))
+      } else if (c.link) {
         inner.push(h('button', {
           key: 't', type: 'button', className: 'adp-link', title: c.t, onClick: () => onAsset && onAsset(c.link),
         }, c.t))
@@ -553,7 +607,7 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', className: 'adp-btn', onClick }, state || t('copy'))
     }
 
-    function TableSection({ sec, t, onAsset }) {
+    function TableSection({ sec, t, onAsset, onCreativeStatus, creativeBusy }) {
       const body = []
       if (sec.groups && sec.groups.length) {
         for (const g of sec.groups) {
@@ -562,12 +616,16 @@ window.__ModuleLoader__.load({
               g.label,
               g.note ? h('span', { className: 'adp-group-note' }, g.note) : null)))
           for (let i = 0; i < g.rows.length; i += 1) {
-            body.push(h('tr', { key: `g:${g.label}:${i}` }, g.rows[i].map((c, j) => h(Cell, { key: j, value: c, onAsset }))))
+            body.push(h('tr', { key: `g:${g.label}:${i}` }, g.rows[i].map((c, j) => h(Cell, {
+              key: j, value: c, onAsset, onCreativeStatus, creativeBusy, t,
+            }))))
           }
         }
       } else if (sec.rows && sec.rows.length) {
         for (let i = 0; i < sec.rows.length; i += 1) {
-          body.push(h('tr', { key: i }, sec.rows[i].map((c, j) => h(Cell, { key: j, value: c, onAsset }))))
+          body.push(h('tr', { key: i }, sec.rows[i].map((c, j) => h(Cell, {
+            key: j, value: c, onAsset, onCreativeStatus, creativeBusy, t,
+          }))))
         }
       } else if (sec.empty) {
         body.push(h('tr', { key: 'empty' }, h('td', { colSpan: sec.columns.length, className: 'adp-emptyrow' }, sec.empty)))
@@ -582,12 +640,14 @@ window.__ModuleLoader__.load({
           h('table', { className: 'adp-table' },
             h('thead', null, h('tr', null, sec.columns.map((c, i) => h('th', { key: i }, c.label)))),
             h('tbody', null, body),
-            sec.footer ? h('tfoot', null, h('tr', null, sec.footer.map((c, i) => h(Cell, { key: i, value: c, onAsset })))) : null)),
+            sec.footer ? h('tfoot', null, h('tr', null, sec.footer.map((c, i) => h(Cell, {
+              key: i, value: c, onAsset, onCreativeStatus, creativeBusy, t,
+            })))) : null)),
         sec.note ? h('div', { className: 'adp-note' }, sec.note) : null)
     }
 
-    function Section({ sec, t, onAsset }) {
-      if (sec.kind === 'table') return h(TableSection, { sec, t, onAsset })
+    function Section({ sec, t, onAsset, onCreativeStatus, creativeBusy }) {
+      if (sec.kind === 'table') return h(TableSection, { sec, t, onAsset, onCreativeStatus, creativeBusy })
       if (sec.kind === 'kpis') {
         return h('div', { className: 'adp-section' },
           h('div', { className: 'adp-sec-head' }, h('h3', null, sec.title)),
@@ -642,7 +702,7 @@ window.__ModuleLoader__.load({
         item.b ? h('div', { className: 'adp-kpi-b' }, item.b) : null)
     }
 
-    function Report({ res, t, onAsset, onExportMd }) {
+    function Report({ res, t, onAsset, onExportMd, onCreativeStatus, creativeBusy }) {
       const model = res.model || {}
       const kpis = model.kpis || []
       const sections = model.sections || []
@@ -659,7 +719,7 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'adp-box adp-box-warn' }, model.warnings.map((w, i) => h('div', { key: i }, w)))
           : null,
 
-        sections.map((sec, i) => h(Section, { key: i, sec, t, onAsset })),
+        sections.map((sec, i) => h(Section, { key: i, sec, t, onAsset, onCreativeStatus, creativeBusy })),
 
         h('div', { className: 'adp-meta' },
           res.account ? h('span', null, `${t('account')} ${res.account}`) : null,
@@ -1300,10 +1360,14 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [accounts, setAccounts] = React.useState(SESSION.accounts)
       const [asset, setAsset] = React.useState(null)
+      const [creativeBusy, setCreativeBusy] = React.useState({})
+      const [notice, setNotice] = React.useState(null)
       const booted = React.useRef(false)
       const paramsRef = React.useRef(params)
       paramsRef.current = params
       const inflight = React.useRef(0)
+      const creativeBusyRef = React.useRef({})
+      const noticeTimer = React.useRef(null)
 
       // 切走插件、面板卸载后这些状态也留着，回来直接接着看
       // （日期参数只在启动拿到真实窗口后才存，免得把空壳参数当成"已初始化"）
@@ -1318,6 +1382,10 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         SESSION.listener = setResults
         return () => { if (SESSION.listener === setResults) SESSION.listener = null }
+      }, [])
+
+      React.useEffect(() => () => {
+        if (noticeTimer.current) clearTimeout(noticeTimer.current)
       }, [])
 
       // 结果直接写进模块缓存：就算请求回来时面板已被卸载，数据也不会丢
@@ -1354,6 +1422,52 @@ window.__ModuleLoader__.load({
           if (inflight.current === 0) setBusy(false)
         }
       }, [commitResult])
+
+      const flash = React.useCallback((kind, text) => {
+        setNotice({ kind, text })
+        if (noticeTimer.current) clearTimeout(noticeTimer.current)
+        noticeTimer.current = setTimeout(() => setNotice(null), 4500)
+      }, [])
+
+      const changeCreativeStatus = React.useCallback(async (action) => {
+        const creativeId = String(action?.creativeId || '')
+        if (!creativeId || !action?.status || creativeBusyRef.current[creativeId]) return
+        // 只操作当前这份创意报告所属的账户；用户改了账户下拉但没重查时，不能拿旧表去新账户上执行。
+        const account = String(SESSION.results?.creatives?.account || paramsRef.current.account || '')
+        if (!account) {
+          flash('err', `${t('creativeActionFailed')}：${t('accountNone')}`)
+          return
+        }
+
+        if (action.status === 'AD_STATUS_SUSPEND') {
+          const question = t('creativeConfirmPause').replace('{name}', action.name || creativeId)
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(question)) return
+        }
+
+        creativeBusyRef.current = { ...creativeBusyRef.current, [creativeId]: true }
+        setCreativeBusy(creativeBusyRef.current)
+        try {
+          const r = await post('api/ad-tools/creative-status', {
+            account_id: account,
+            creative_id: creativeId,
+            status: action.status,
+          })
+          if (!r.ok) {
+            flash('err', `${t('creativeActionFailed')}：${r.error || ''}`)
+            return
+          }
+          const done = action.status === 'AD_STATUS_SUSPEND' ? t('creativePaused') : t('creativeEnabled')
+          flash('ok', `${action.name || creativeId} ${done}`)
+          await run('creatives', { ...paramsRef.current, account })
+        } catch (e) {
+          flash('err', `${t('creativeActionFailed')}：${msgOf(e)}`)
+        } finally {
+          const next = { ...creativeBusyRef.current }
+          delete next[creativeId]
+          creativeBusyRef.current = next
+          setCreativeBusy(next)
+        }
+      }, [flash, run, t])
 
       // 账户下拉：设置里保存后重新拉一次；如果当前选中的账户已不在列表里，回落到默认账户
       const refreshAccounts = React.useCallback(() => {
@@ -1537,7 +1651,10 @@ window.__ModuleLoader__.load({
             res.error || ''),
           res.detail ? h('pre', { className: 'adp-pre' }, res.detail) : null)
       } else {
-        body = h(Report, { res, t, onAsset: openAsset, onExportMd: exportMd })
+        body = h(Report, {
+          res, t, onAsset: openAsset, onExportMd: exportMd,
+          onCreativeStatus: changeCreativeStatus, creativeBusy,
+        })
       }
 
       return h('div', { className: 'adp-page' },
@@ -1554,7 +1671,9 @@ window.__ModuleLoader__.load({
           }, view === 'settings' ? t('back') : t('settings'))),
         h('div', { className: 'adp-bar' }, tabs),
         paramsBar,
-        h('div', { className: 'adp-body' }, body),
+        h('div', { className: 'adp-body' },
+          notice ? h('div', { className: `adp-box ${notice.kind === 'ok' ? 'adp-box-ok' : 'adp-box-err'}` }, notice.text) : null,
+          body),
         asset ? h(AssetModal, { state: asset, t, onClose: () => setAsset(null) }) : null)
     }
 
