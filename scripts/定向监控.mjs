@@ -235,18 +235,32 @@ const sameJSON = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? nul
 
 /* ════════ 0) 实际人群画像（性别 / 年龄 / 省份）════════ */
 const AUD_FIELDS = ["cost", "view_count", "valid_click_count",
-  "mini_game_register_users", "mini_game_create_role_users", "mini_game_retention_d1"];
+  "mini_game_register_users", "mini_game_create_role_users"];
+const RET_FIELDS = ["mini_game_retention_d1"];
 
-async function fetchTag(type, dim, start, end) {
+async function fetchTag(type, dim, start, end, fields = AUD_FIELDS) {
   const r = await api("/v3.0/targeting_tag_reports/get", {
     account_id: ACCOUNT, type, level: "ADVERTISER",
     date_range: JSON.stringify({ start_date: start, end_date: end }),
     group_by: JSON.stringify([dim]),
-    fields: JSON.stringify([dim, ...AUD_FIELDS]),   // group_by 的维度 id 必须同时在 fields 里
+    fields: JSON.stringify([dim, ...fields]),   // group_by 的维度 id 必须同时在 fields 里
     page: "1", page_size: "200",
   });
   if (r.code !== 0) return { err: `${r.code} ${r.message_cn || r.message}` };
   return { list: r.data?.list || [] };
+}
+
+/* 次留按【注册日】归属：消耗/注册/创角取 [S,E]，次留取 [S+1,E+1]（不超过今天）。
+   广告后台同日行 = 该队列的次留；API retention_d1 按留存发生日报，故必须错后一天取。 */
+async function fetchTagWithRet(type, dim, start, end, retStart, retEnd) {
+  const base = await fetchTag(type, dim, start, end);
+  if (base.err) return base;
+  await new Promise((r) => setTimeout(r, 700));
+  const ret = await fetchTag(type, dim, retStart, retEnd, RET_FIELDS);
+  if (ret.err) return { ...base, retErr: ret.err };
+  const map = new Map((ret.list || []).map((x) => [String(x[dim]), x.mini_game_retention_d1 || 0]));
+  for (const x of base.list || []) x.mini_game_retention_d1 = map.get(String(x[dim])) || 0;
+  return base;
 }
 
 const argDates = process.argv.slice(2).filter(a => /^\d{4}-\d{2}-\d{2}$/.test(a));
@@ -255,12 +269,18 @@ const AUD_END = argDates[1] || DEF_END;
 
 const audience = { start: AUD_START, end: AUD_END, gender: [], age: [], region: [], total: 0, errs: [], skipped: NO_AUDIENCE };
 if (!NO_AUDIENCE) {
+  const retStart = SHIFT(AUD_START, 1);
+  const retEnd = SHIFT(AUD_END, 1) <= TODAY ? SHIFT(AUD_END, 1) : TODAY;
+  audience.retStart = retStart; audience.retEnd = retEnd;
   const [g, a, rg] = [
-    await fetchTag("GENDER", "gender_id", AUD_START, AUD_END),
-    await new Promise(r => setTimeout(r, 900)).then(() => fetchTag("AGE", "age_id", AUD_START, AUD_END)),
-    await new Promise(r => setTimeout(r, 900)).then(() => fetchTag("REGION", "region_id", AUD_START, AUD_END)),
+    await fetchTagWithRet("GENDER", "gender_id", AUD_START, AUD_END, retStart, retEnd),
+    await new Promise(r => setTimeout(r, 900)).then(() => fetchTagWithRet("AGE", "age_id", AUD_START, AUD_END, retStart, retEnd)),
+    await new Promise(r => setTimeout(r, 900)).then(() => fetchTagWithRet("REGION", "region_id", AUD_START, AUD_END, retStart, retEnd)),
   ];
-  for (const [name, res] of [["GENDER", g], ["AGE", a], ["REGION", rg]]) if (res.err) audience.errs.push(`${name}: ${res.err}`);
+  for (const [name, res] of [["GENDER", g], ["AGE", a], ["REGION", rg]]) {
+    if (res.err) audience.errs.push(`${name}: ${res.err}`);
+    else if (res.retErr) audience.errs.push(`${name} 次留: ${res.retErr}`);
+  }
   const norm = (res, idKey, nameOf) => (res.list || []).map(x => ({
     id: x[idKey],
     name: nameOf(x[idKey]),
@@ -443,6 +463,8 @@ if (units.some(u => u.diffs.length)) {
 const bps = (v, t) => (t > 0 ? (v / t * 100).toFixed(1) + "%" : "—");
 if (!audience.skipped) {   // 关掉画像（TARGETING_NO_AUDIENCE=1）时不占版面
 console.log(`🎯 实际人群画像 · 窗口 ${audience.start} ~ ${audience.end} · 消耗合计 ${audience.total.toFixed(2)} 元`);
+console.log(`   次留按注册日归属：消耗/注册/创角取 ${audience.start}~${audience.end}，次留取 ${audience.retStart}~${audience.retEnd}`);
+console.log(`   ℹ️ 分维次留合计可能略低于账户总额（最新回传尚未完成分维归因）`);
 if (audience.errs.length) console.log(`  ⚠️ 有维度拉取失败：${audience.errs.join("；")}`);
 
 const audRow = (name, x, indent = 4) => {

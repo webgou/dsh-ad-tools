@@ -16,8 +16,11 @@
  *
  * 凭证: MKT_ACCESS_TOKEN 环境变量 → 仓库 tmp/tencentads_credentials.json → 看板 tokens.json（兜底）
  *
- * 口径（沿用 REFERENCE / 速查）:
- *   - 次留率 = retention_d1[D] ÷ 创角[D-1]（错位队列口径）
+ * 口径（2026-12-07 与广告后台逐行对账）:
+ *   - 广告后台按【注册日】归属次日留存：后台 次留[D] = API retention_d1[D+1]
+ *   - 次留率（注册口径）= 次留人数[D+1] ÷ 注册人数[D]（广告后台口径）
+ *   - 次留率（创角口径）= 次留人数[D+1] ÷ 创角人数[D]（权威，同队列）
+ *   - 次留成本 = 消耗[D] ÷ 次留[D+1]（注册日归属）
  *   - 付费 = 点击归因 purchase_dedup_clk_pv / purchase_clk_amount（分）/ purchase_clk_roi
  *   - T+1 未收盘的次日留存/付费会偏低，逐日表按 API 原样列出；「待补」列不做推断
  *   - 深度指标缺失（字段返回 undefined）显示 "—"，不当 0 处理
@@ -99,19 +102,20 @@ const DAILY_F = ["date", "cost", "view_count", "valid_click_count", "conversions
 const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
 
 (async () => {
-  const S1 = shift(S, -1);
+  const E1 = shift(E, 1);
+  const PULL_END = E1 <= TODAY ? E1 : TODAY;   // 注册日归属：次留要多取到 E+1（不超过今天）
 
-  // 1) 账户逐日（多取前一日做次留分母）
+  // 1) 账户逐日（多取一天拿 E 队列的次留）
   const acctDaily = await getAll("/v3.0/daily_reports/get", {
     account_id: ACCOUNT, level: "REPORT_LEVEL_ADVERTISER",
-    date_range: JSON.stringify({ start_date: S1, end_date: E }),
+    date_range: JSON.stringify({ start_date: S, end_date: PULL_END }),
     group_by: JSON.stringify(["date"]), fields: JSON.stringify(DAILY_F),
   });
 
   // 2) 组 × 逐日
   const agDaily = await getAll("/v3.0/daily_reports/get", {
     account_id: ACCOUNT, level: "REPORT_LEVEL_ADGROUP",
-    date_range: JSON.stringify({ start_date: S1, end_date: E }),
+    date_range: JSON.stringify({ start_date: S, end_date: PULL_END }),
     group_by: JSON.stringify(["date", "adgroup_id"]), fields: JSON.stringify(["adgroup_id", ...DAILY_F]),
   });
 
@@ -158,7 +162,7 @@ const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
 
   // 逐日行（账户级）
   const daily = acctDaily.filter(x => x.date >= S && x.date <= E).sort((a, b) => a.date < b.date ? -1 : 1);
-  const prevOf = (date) => acctDaily.find(x => x.date === shift(date, -1));
+  const nextOf = (date) => acctDaily.find(x => x.date === shift(date, 1));
 
   // 组级窗口汇总
   const win = agDaily.filter(x => x.date >= S && x.date <= E);
@@ -169,14 +173,18 @@ const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
     const o = byAg[k];
     o.cost += N(x.cost) || 0; o.view += N(x.view_count) || 0; o.click += N(x.valid_click_count) || 0; o.conv += N(x.conversions_count) || 0;
     o.reg += N(x.mini_game_register_users) || 0; o.cr += N(x.mini_game_create_role_users) || 0;
-    if (N(x.mini_game_retention_d1) !== null) { o.hasRT = true; o.rt += N(x.mini_game_retention_d1); }
     if (N(x.purchase_dedup_clk_pv) !== null) { o.hasPay = true; o.pay += N(x.purchase_dedup_clk_pv); }
     if (N(x.purchase_clk_amount) !== null) o.amt += N(x.purchase_clk_amount);
   }
-  // 窗口次留分母：[S-1, E-1] 创角（错位）
-  const crPrevWin = {};
-  for (const x of agDaily.filter(x => x.date >= S1 && x.date <= shift(E, -1))) {
-    const k = String(x.adgroup_id); crPrevWin[k] = (crPrevWin[k] || 0) + (N(x.mini_game_create_role_users) || 0);
+  // 注册日归属：组维度的次留取 [S+1, E+1]
+  const rtByAg = {};
+  const retWin = agDaily.filter(x => x.date >= shift(S, 1) && x.date <= PULL_END);
+  for (const x of retWin) {
+    const k = String(x.adgroup_id);
+    rtByAg[k] = (rtByAg[k] || 0) + (N(x.mini_game_retention_d1) || 0);
+  }
+  for (const [k, o] of Object.entries(byAg)) {
+    if (k in rtByAg) { o.rt = rtByAg[k]; o.hasRT = true; }
   }
 
   // 时段分桶
@@ -266,33 +274,44 @@ const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
   L.push(`# 账户 ${ACCOUNT} 最近一周日报（${S} ~ ${E}）`);
   L.push(``);
   L.push(`> 生成：${TODAY} · 脚本 \`tools/ad-tools/周报生成器.mjs\`（固定模板，重复执行）`);
-  L.push(`> 数据时点：日终口径；窗口末日深度指标（次留/付费）按回传进度可能偏低，"—"=字段未返回`);
-  L.push(`> 次留口径：retention_d1[D] ÷ 创角[D-1]（错位队列）；付费=点击归因 purchase_dedup_clk_pv / purchase_clk_amount`);
+  L.push(`> 数据时点：日终口径；窗口末日队列的次留在次日回传，"—"=字段未返回`);
+  L.push(`> 次留口径：按注册日归属（后台 次留[D]=API retention_d1[D+1]）；次留率（注册口径/创角口径）均为同队列；次留成本 = 消耗[D] ÷ 次留[D+1]；付费=点击归因 purchase_dedup_clk_pv / purchase_clk_amount`);
   L.push(``);
   L.push(`## 一、账户逐日`);
   L.push(``);
-  L.push(`| 日期 | 花费(元) | 曝光 | 点击 | CTR | 转化 | 转化成本 | 注册 | 创角 | 次留 | 次留率(错位) | 付费人数 | 付费金额(元) |`);
-  L.push(`|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
+  L.push(`| 日期 | 花费(元) | 曝光 | 点击 | CTR | 转化 | 转化成本 | 注册 | 创角 | 次留 | 次留率(创角口径) | 次留成本 | 付费人数 | 付费金额(元) |`);
+  L.push(`|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
   for (const x of daily) {
-    const p = prevOf(x.date);
+    const n = nextOf(x.date);
     const c = yuan(N(x.cost)), cl = N(x.valid_click_count), vw = N(x.view_count), cv = N(x.conversions_count);
-    const rt = N(x.mini_game_retention_d1), crPrev = p ? N(p.mini_game_create_role_users) : null;
-    L.push(`| ${x.date} | ${f2(c)} | ${f0(vw)} | ${f0(cl)} | ${pct(cl, vw)} | ${f0(cv)} | ${per(c, cv)} | ${f0(N(x.mini_game_register_users))} | ${f0(N(x.mini_game_create_role_users))} | ${f0(rt)} | ${pct(rt, crPrev)} | ${f0(N(x.purchase_dedup_clk_pv))} | ${f2(yuan(N(x.purchase_clk_amount)))} |`);
+    const cr = N(x.mini_game_create_role_users);
+    const rtRaw = n ? N(n.mini_game_retention_d1) : null;
+    const rt = rtRaw;   // null = 次日尚未回传
+    const rtCost = rt > 0 ? c / rt : null;
+    L.push(`| ${x.date} | ${f2(c)} | ${f0(vw)} | ${f0(cl)} | ${pct(cl, vw)} | ${f0(cv)} | ${per(c, cv)} | ${f0(N(x.mini_game_register_users))} | ${f0(cr)} | ${rt == null ? "—" : f0(rt)} | ${rt == null ? "—" : pct(rt, cr)} | ${f2(rtCost)} | ${f0(N(x.purchase_dedup_clk_pv))} | ${f2(yuan(N(x.purchase_clk_amount)))} |`);
   }
-  const tot = daily.reduce((a, x) => ({ c: a.c + (N(x.cost) || 0), v: a.v + (N(x.view_count) || 0), k: a.k + (N(x.valid_click_count) || 0), cv: a.cv + (N(x.conversions_count) || 0) }), { c: 0, v: 0, k: 0, cv: 0 });
-  L.push(`| **合计** | **${f2(yuan(tot.c))}** | ${f0(tot.v)} | ${f0(tot.k)} | ${pct(tot.k, tot.v)} | ${f0(tot.cv)} | ${per(yuan(tot.c), tot.cv)} | | | | | | |`);
+  const tot = daily.reduce((a, x) => {
+    const n = nextOf(x.date);
+    return {
+      c: a.c + (N(x.cost) || 0), v: a.v + (N(x.view_count) || 0), k: a.k + (N(x.valid_click_count) || 0), cv: a.cv + (N(x.conversions_count) || 0),
+      reg: a.reg + (N(x.mini_game_register_users) || 0), cr: a.cr + (N(x.mini_game_create_role_users) || 0),
+      rt: a.rt + (n && N(n.mini_game_retention_d1) !== null ? N(n.mini_game_retention_d1) : 0),
+      pay: a.pay + (N(x.purchase_dedup_clk_pv) || 0), amt: a.amt + (N(x.purchase_clk_amount) || 0),
+    };
+  }, { c: 0, v: 0, k: 0, cv: 0, reg: 0, cr: 0, rt: 0, pay: 0, amt: 0 });
+  L.push(`| **合计** | **${f2(yuan(tot.c))}** | ${f0(tot.v)} | ${f0(tot.k)} | ${pct(tot.k, tot.v)} | ${f0(tot.cv)} | ${per(yuan(tot.c), tot.cv)} | ${f0(tot.reg)} | ${f0(tot.cr)} | ${f0(tot.rt)} | ${pct(tot.rt, tot.cr)} | ${tot.rt > 0 ? f2(yuan(tot.c) / tot.rt) : "—"} | ${f0(tot.pay)} | ${f2(yuan(tot.amt))} |`);
   L.push(``);
   L.push(`## 二、广告组窗口汇总（${S} ~ ${E}）`);
   L.push(``);
-  L.push(`| 组 | 名称 | 花费 | 占比 | 曝光 | CTR | 转化 | 转化成本 | 注册 | 创角 | 次留 | 次留率(错位) | 付费人数 | 付费金额 |`);
-  L.push(`|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
+  L.push(`| 组 | 名称 | 花费 | 占比 | 曝光 | CTR | 转化 | 转化成本 | 注册 | 创角 | 次留 | 次留率(创角口径) | 次留成本 | 付费人数 | 付费金额 |`);
+  L.push(`|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
   for (const id of agOrder) {
     const o = byAg[id];
-    const denom = crPrevWin[id];
+    const rtCost = o.hasRT && o.rt > 0 ? yuan(o.cost) / o.rt : null;
     const share = tot.c > 0 ? (100 * o.cost / tot.c).toFixed(1) + "%" : "—";
-    L.push(`| ${id} | ${tag(id)} | ${f2(yuan(o.cost))} | ${share} | ${f0(o.view)} | ${pct(o.click, o.view)} | ${f0(o.conv)} | ${per(yuan(o.cost), o.conv)} | ${f0(o.reg)} | ${f0(o.cr)} | ${o.hasRT ? f0(o.rt) : "—"} | ${o.hasRT ? pct(o.rt, denom) : "—"} | ${o.hasPay ? f0(o.pay) : "—"} | ${o.hasPay ? f2(yuan(o.amt)) : "—"} |`);
+    L.push(`| ${id} | ${tag(id)} | ${f2(yuan(o.cost))} | ${share} | ${f0(o.view)} | ${pct(o.click, o.view)} | ${f0(o.conv)} | ${per(yuan(o.cost), o.conv)} | ${f0(o.reg)} | ${f0(o.cr)} | ${o.hasRT ? f0(o.rt) : "—"} | ${o.hasRT ? pct(o.rt, o.cr) : "—"} | ${o.hasRT ? f2(rtCost) : "—"} | ${o.hasPay ? f0(o.pay) : "—"} | ${o.hasPay ? f2(yuan(o.amt)) : "—"} |`);
   }
-  L.push(`| **合计** | — | **${f2(yuan(tot.c))}** | 100% | ${f0(tot.v)} | ${pct(tot.k, tot.v)} | ${f0(tot.cv)} | ${per(yuan(tot.c), tot.cv)} | | | | | | |`);
+  L.push(`| **合计** | — | **${f2(yuan(tot.c))}** | 100% | ${f0(tot.v)} | ${pct(tot.k, tot.v)} | ${f0(tot.cv)} | ${per(yuan(tot.c), tot.cv)} | ${f0(tot.reg)} | ${f0(tot.cr)} | ${f0(tot.rt)} | ${pct(tot.rt, tot.cr)} | ${tot.rt > 0 ? f2(yuan(tot.c) / tot.rt) : "—"} | ${f0(tot.pay)} | ${f2(yuan(tot.amt))} |`);
   L.push(``);
   L.push(`## 三、时段分析`);
   L.push(``);
@@ -348,23 +367,25 @@ const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
   }
   L.push(`## 五、口径与限制`);
   L.push(``);
-  L.push(`- 深度指标未回传的日/组显示 "—"，不做 0 推断；次日留存天然 T+1 回传，窗口末日会偏低。`);
+  L.push(`- 深度指标未回传的日/组显示 "—"，不做 0 推断；次留按注册日归属，D 日队列的次留在 D+1 回传。`);
   L.push(`- 单元配置按报表出现 ID 逐查（列表接口会漏新建/过期单元）；已删除/过期单元配置可能取不到。`);
   L.push(`- 付费=点击归因（平台侧），与游戏后台对账时注意激励场景次留口径差异（平台按注册/游戏按创角）。`);
+  L.push(`- 次留率（注册口径/创角口径）与次留成本均按注册日归属：次留[D]=API retention_d1[D+1]；次留成本 = 消耗[D] ÷ 次留[D+1]。旧脚本直接取 API 当日值，导致 12-04 这类行错位成 0。`);
   const md = L.join("\n");
 
   // ── 结构化数据（网页端用，与 Markdown 同一份计算结果）──
   const roiIds = new Set(agConf.filter(isROI).map(g => String(g.adgroup_id)));
   const cfgOf = (id) => agConf.find(g => String(g.adgroup_id) === id);
   const mkGroup = (id) => {
-    const o = byAg[id], cfg = cfgOf(id), denom = crPrevWin[id];
+    const o = byAg[id], cfg = cfgOf(id);
     return {
       id, name: tag(id), isROI: roiIds.has(id),
       cost: yuan(o.cost), share: tot.c > 0 ? o.cost / tot.c : null,
       view: o.view, ctr: o.view > 0 ? o.click / o.view : null,
       conv: o.conv, convCost: o.conv > 0 ? yuan(o.cost) / o.conv : null,
       reg: o.reg, cr: o.cr,
-      rt: o.hasRT ? o.rt : null, rtRate: o.hasRT ? (denom > 0 ? o.rt / denom : null) : null,
+      rt: o.hasRT ? o.rt : null, rtRate: o.hasRT && o.cr > 0 ? o.rt / o.cr : null,
+      rtCost: o.hasRT && o.rt > 0 ? yuan(o.cost) / o.rt : null,
       pay: o.hasPay ? o.pay : null, payAmt: o.hasPay ? yuan(o.amt) : null,
       bid: cfg ? yuan(N(cfg.bid_amount)) : null,
       budget: cfg && cfg.daily_budget ? yuan(cfg.daily_budget) : null,
@@ -380,16 +401,19 @@ const AG_F = ["adgroup_id", ...DAILY_F.filter(f => f !== "date")];
   };
   const DATA = {
     kind: "weekly", account: ACCOUNT, start: S, end: E, generated: TODAY, tokenSrc: CRED.src,
-    total: { cost: yuan(tot.c), view: tot.v, click: tot.k, ctr: tot.v > 0 ? tot.k / tot.v : null, conv: tot.cv, convCost: tot.cv > 0 ? yuan(tot.c) / tot.cv : null },
+    retStart: shift(S, 1), retEnd: PULL_END, tailIsToday: PULL_END >= TODAY,
+    total: { cost: yuan(tot.c), view: tot.v, click: tot.k, ctr: tot.v > 0 ? tot.k / tot.v : null, conv: tot.cv, convCost: tot.cv > 0 ? yuan(tot.c) / tot.cv : null, reg: tot.reg, cr: tot.cr, rt: tot.rt, rtRate: tot.cr > 0 ? tot.rt / tot.cr : null, rtCost: tot.rt > 0 ? yuan(tot.c) / tot.rt : null },
     daily: daily.map(x => {
-      const p = prevOf(x.date);
+      const n = nextOf(x.date);
       const c = yuan(N(x.cost)), cl = N(x.valid_click_count), vw = N(x.view_count), cv = N(x.conversions_count);
-      const rt = N(x.mini_game_retention_d1), crPrev = p ? N(p.mini_game_create_role_users) : null;
+      const cr = N(x.mini_game_create_role_users);
+      const rt = n ? N(n.mini_game_retention_d1) : null;   // 注册日归属：D 队列的次留在 D+1
       return {
         date: x.date, cost: c, view: vw, click: cl, ctr: vw > 0 ? cl / vw : null,
         conv: cv, convCost: cv > 0 ? c / cv : null,
-        reg: N(x.mini_game_register_users), cr: N(x.mini_game_create_role_users),
-        rt, rtRate: (rt !== null && crPrev > 0) ? rt / crPrev : null,
+        reg: N(x.mini_game_register_users), cr,
+        rt, rtRate: (rt !== null && cr > 0) ? rt / cr : null,
+        rtCost: (rt > 0) ? c / rt : null,
         pay: N(x.purchase_dedup_clk_pv), payAmt: yuan(N(x.purchase_clk_amount)),
       };
     }),

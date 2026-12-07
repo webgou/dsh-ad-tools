@@ -28,21 +28,20 @@
  *    「进游戏」事件，游戏侧看不到 → 账户真实获客成本要用「创角成本」，不是「注册成本」。
  *    实测：注册成本 4.02 元 vs 创角成本 7.75 元（全期，差 2 倍）。
  *
- * 2) `mini_game_retention_d1` 是【次日留存的创角人数（整数）】，不是百分比，分母是【创角】。
- *    正确次留率 = retention_d1 ÷ mini_game_create_role_users。
- *    🔴 次留率有两个分母（差 ~3.3 倍＝注册÷创角），两个都对，别混：
- *       · ÷注册（同日）= 广告后台显示的那列率（个位数）= 平台自带 retention_d1_rate
- *       · ÷前一日创角（错位）= 权威口径 ← 本脚本用这个
- *       ⛔ 别混着比，会得出「差了 3 倍」的假矛盾（是两个不同指标）。
+ * 2) `mini_game_retention_d1` 是【次日留存的创角人数（整数）】，不是百分比。
+ *    API 按【留存发生日】回报：retention_d1[D] = D-1 注册队列的次日留存。
+ *    广告后台按【注册日】归属：后台 次留[D] = API retention_d1[D+1]（2026-12-07 行级对账钉死）。
+ *    → 最新完整队列是【前天 y2】：它的次日留存发生在【昨天 y1】。
  *
- * 3) ⚠️ 次留按【留存发生日】回报，不是【注册日】：
- *       retention_d1[D] 对应的是 D-1 那批创角队列。
- *    → 【逐日】算次留率，分母必须用【前一日】创角：ret[D] ÷ cr[D-1]
- *    → 【区间汇总】**也要错位**（09-23 修正旧说法）：对齐的分母是 [S-1, E-1] 的创角。
- *      放量期差 31%（09-12~09-20：26.02% vs 19.95%），只有平稳期才可忽略。
- *      本脚本用的是【单日对齐】：昨日次留 ÷ 前日创角，不受此影响。
- *    实测依据：7 月账户级按天，同日口径会产生 187.5%/166.7%/115.8% 三个>100% 的不可能值；
- *    错位口径最大值 23.3%，且加权 14.63% 精确对上游戏侧 15.21% / 区间汇总 14.69%。
+ * 3) 🔴 本脚本用注册日归属，与广告后台同日行一致：
+ *       · 队列次留 yRet = retention_d1[y1]（= y2 注册队列的 D1）
+ *       · 注册口径 = 次留人数 yRet ÷ y2 注册人数（广告后台「次留%」列）
+ *       · 创角口径 = 次留人数 yRet ÷ y2 创角人数（权威，同队列）
+ *       · 次留成本 = y2 队列消耗 ÷ yRet
+ *    ⛔ 不要用 y1 注册做分母：那是另一批人；也不要拿 retention_d1[y2] 当 y2 队列的次留
+ *       （retention_d1[y2] 属于 y3 队列，会错一天）。
+ *    12-04 案例：220.66 元 ÷ retention_d1[12-05]=14 = 15.76 元，与广告后台 12-04 行一致；
+ *    旧脚本把 retention_d1[12-04]=0 当 12-04 行，才出现「12-04 次留=0」。
  *
  * 4) 新单元 D1 未成熟时该字段返回 0（创角日 +1 天未过）→ 是未成熟，不是真的 0。
  *
@@ -155,10 +154,10 @@ async function api(path, query = {}) {
 }
 const F2 = (n) => (n == null ? "—" : n.toFixed(2));
 const PCT = (n) => (n == null ? "—" : (n * 100).toFixed(1) + "%");
-const PCT2 = (n) => (n == null ? "—" : (n * 100).toFixed(2) + "%");   // 个位数的率（÷注册）给两位
+const PCT2 = (n) => (n == null ? "—" : (n * 100).toFixed(2) + "%");   // 注册口径的个位数率给两位
 
 // ── 1) 报表：取 3 天（D-2 / D-1 / D），按【日期 × 单元】双维分组 ──
-//    需要 3 天是因为：今日次留的分母 = 昨日创角；昨日完整次留的分母 = 前日创角
+//    需要 3 天是因为：今天回传的次留属于昨天队列；昨天回传的次留属于前天队列（最新完整）
 const rp = await api("/v3.0/daily_reports/get", {
   account_id: ACCOUNT,
   level: "REPORT_LEVEL_ADGROUP",
@@ -209,7 +208,7 @@ const st = IDS.length ? await api("/v3.0/adgroups/get", {
 }) : { code: 0, data: { list: [] } };
 
 console.log(`\n📊 盯盘报告 · ${today} ${String(hour).padStart(2, "0")} 点`);
-console.log(`口径：成本/创角｜🔴 次留率【两个分母都列，别混】：÷创角（错位，权威）与 ÷注册（同日，＝广告后台那个数）｜保本线 ${BREAKEVEN} 元/创角`);
+console.log(`口径：成本/创角｜次留按注册日归属（与广告后台同日行一致）｜次留率 注册口径（后台）/ 创角口径（权威）｜保本线 ${BREAKEVEN} 元/创角`);
 console.log("─".repeat(70));
 
 if (st.code !== 0) alerts.push("状态回查失败: " + (st.message_cn || st.message));
@@ -267,14 +266,14 @@ for (const id of IDS) {
 }
 
 // ── 4) 逐单元核算 ──
-// 🔴 次留率有【两个分母】（差约 3.3 倍），两个都列，别混：
-//     · ÷注册（同日）＝ 广告后台显示的那个数（个位数）
-//     · ÷创角（错位）＝ 权威口径，retention_d1 报的本就是「创角人数」的次日留存
+// 🔴 次留率有【两个口径】（差约 3.3 倍），两个都列，别混：
+//     · 注册口径 ＝ 次留人数÷注册人数，广告后台显示的那个数（同一注册队列）
+//     · 创角口径 ＝ 次留人数÷创角人数，权威（retention_d1 报的本就是「创角人数」的次日留存）
 console.log("─".repeat(70));
-console.log(`【核心指标】次留率取【昨日完整】口径：retention_d1[${y1}] ÷ 创角[${y2}]（权威）；同列再给 ÷ 注册[${y1}]（＝广告后台口径）`);
+console.log(`【核心指标】次留取最新完整队列：${y2} 注册队列的次留在 ${y1} 回传；注册口径=次留人数÷${y2}注册人数（＝广告后台 ${y2} 行），创角口径=次留人数÷${y2}创角人数（权威）`);
 console.log("  " + padE("单元", W) + padS("消耗", 9) + padS("预算%", 8) +
   padS("注册", 7) + padS("创角", 7) + padS("创角率", 8) + padS("创角成本", 10) +
-  padS("超标", 7) + padS("次留率÷注册", 13) + padS("次留率÷创角", 13) + padS("今日次留", 10));
+  padS("超标", 7) + padS("次留率(注册口径)", 18) + padS("次留率(创角口径)", 18) + padS("今日次留", 10));
 
 let tCost = 0, tReg = 0, tCr = 0, tyRet = 0, ty2Cr = 0, tyReg = 0, tyCost = 0;
 const jsonUnits = [];
@@ -289,26 +288,27 @@ for (const id of IDS) {
   const cr = T.mini_game_create_role_users || 0;
   const retToday = T.mini_game_retention_d1 || 0;    // 今日留存事件（进行中）
   const budget = (statusMap[id]?.daily_budget || 0) / 100;
-  const yCost = (Y.cost || 0) / 100;                  // 昨日消耗（算次留成本用）
-  const yReg = Y.mini_game_register_users || 0;       // 昨日注册 → 「÷注册」口径的分母
-  const yRet = Y.mini_game_retention_d1 || 0;         // 昨日留存事件 = 前日队列的完整次留
-  const y2Cr = Y2.mini_game_create_role_users || 0;   // 前日创角 = 昨日的正确分母
+  const yCost = (Y.cost || 0) / 100;                  // 昨日消耗（仅展示）
+  const y2Cost = (Y2.cost || 0) / 100;                // 前日队列消耗 = 该队列次留成本的分子
+  const yReg = Y2.mini_game_register_users || 0;      // 前日队列注册 → 注册口径分母（广告后台）
+  const yRet = Y.mini_game_retention_d1 || 0;         // 前日队列的完整次留（昨天回传）
+  const y2Cr = Y2.mini_game_create_role_users || 0;   // 前日队列创角 → 创角口径分母（权威）
 
   const crCost = cr > 0 ? cost / cr : null;
   const crRate = reg > 0 ? cr / reg : null;
   const over = crCost != null ? crCost / BREAKEVEN : null;
-  // 🔴 两个分母都算（差约 3.3 倍，不是谁错，是另一个指标）：
-  const retRateY = y2Cr > 0 ? yRet / y2Cr : null;     // ★ 权威口径：÷ 前日创角（错位）
-  const retRateYReg = yReg > 0 ? yRet / yReg : null;  // ★ 广告后台口径：÷ 昨日注册（同日）
-  const yRtCost = yRet > 0 ? yCost / yRet : null;     // 昨日次留成本：昨日消耗 ÷ 昨日次留人数
+  // 🔴 两个口径都算（同一前日队列；差约 3.3 倍，不是谁错，是另一个指标）：
+  const retRateY = y2Cr > 0 ? yRet / y2Cr : null;     // ★ 创角口径：次留人数÷前日队列创角人数（权威）
+  const retRateYReg = yReg > 0 ? yRet / yReg : null;  // ★ 注册口径：次留人数÷前日队列注册人数（广告后台）
+  const yRtCost = yRet > 0 ? y2Cost / yRet : null;    // 次留成本：前日队列消耗 ÷ 该队列次留
 
-  tCost += cost; tReg += reg; tCr += cr; tyRet += yRet; ty2Cr += y2Cr; tyReg += yReg; tyCost += yCost;
+  tCost += cost; tReg += reg; tCr += cr; tyRet += yRet; ty2Cr += y2Cr; tyReg += yReg; tyCost += y2Cost;
 
   jsonUnits.push({
     id, name: nm, cost, budget,
     budgetPct: budget > 0 ? cost / budget : null,
     reg, cr, crRate, crCost, over,
-    yCost, yReg, yRet, y2Cr,
+    yCost, y2Cost, yReg, yRet, y2Cr,
     retRateYReg, retRateY, yRtCost,
     retToday, breakeven: BREAKEVEN,
   });
@@ -320,8 +320,8 @@ for (const id of IDS) {
     padS(PCT(crRate), 8) +
     padS(crCost == null ? "—" : crCost.toFixed(2), 10) +
     padS(over == null ? "—" : over.toFixed(1) + "×", 7) +
-    padS(PCT2(retRateYReg), 13) +
-    padS(PCT(retRateY), 13) +
+    padS(PCT2(retRateYReg), 18) +
+    padS(PCT(retRateY), 18) +
     padS(retToday > 0 ? String(retToday) : "—", 10)
   );
 
@@ -330,48 +330,48 @@ for (const id of IDS) {
   if (reg >= 50 && cr > 0 && cr / reg < 0.10) alerts.push(`${nm} 创角率仅 ${PCT(cr / reg)}（注册 ${reg}、创角 ${cr}）→ 流量质量差，钱丢在创角前`);
   if (budget > 0 && hour >= 18 && cost < budget * 0.2) alerts.push(`${nm} 消耗仅 ${F2(cost)} 元 / 预算 ${budget} 元（<20%，已过 18 点）→ 消耗不掉`);
   if (budget > 0 && hour >= 12 && cost === 0) alerts.push(`${nm} 今日零消耗（预算 ${budget} 元）`);
-  if (y2Cr >= 20 && yRet / y2Cr < 0.10) alerts.push(`${nm} 昨日完整次留率 ${PCT(yRet / y2Cr)} 偏低（<10%，分母 ${y2Cr}）→ 质量下滑`);
+  if (y2Cr >= 20 && yRet / y2Cr < 0.10) alerts.push(`${nm} 前日队列创角口径次留率 ${PCT(yRet / y2Cr)} 偏低（<10%，分母 ${y2Cr}）→ 质量下滑`);
   if (over != null && over >= 20) alerts.push(`${nm} 创角成本 ${F2(crCost)} 元 = 保本线的 ${over.toFixed(1)} 倍 → 结构性亏损`);
 }
 
-console.log("  " + "─".repeat(W + 92));
+console.log("  " + "─".repeat(W + 102));
 console.log("  " + padE("账户合计", W) + padS(F2(tCost), 9) + padS("—", 8) +
   padS(String(tReg), 7) + padS(String(tCr), 7) +
   padS(PCT(tReg > 0 ? tCr / tReg : null), 8) +
   padS(tCr > 0 ? (tCost / tCr).toFixed(2) : "—", 10) +
   padS(tCr > 0 ? (tCost / tCr / BREAKEVEN).toFixed(1) + "×" : "—", 7) +
-  padS(PCT2(tyReg > 0 ? tyRet / tyReg : null), 13) +
-  padS(PCT(ty2Cr > 0 ? tyRet / ty2Cr : null), 13) +
+  padS(PCT2(tyReg > 0 ? tyRet / tyReg : null), 18) +
+  padS(PCT(ty2Cr > 0 ? tyRet / ty2Cr : null), 18) +
   padS("—", 10)
 );
 if (tyReg > 0 && ty2Cr > 0) {
   console.log(`  ℹ️ 账户级：注册 ${tyReg} / 创角 ${ty2Cr} = ${(tyReg / ty2Cr).toFixed(2)} 倍 → 两个次留率也差这个倍数（分母不同 ≠ 谁错）`);
 }
 
-// ── 5) 昨日完整次留明细（两个分母都列）──
+// ── 5) 前日注册队列的次日留存（昨日回传；两个分母都列）──
 console.log("─".repeat(70));
-console.log(`【昨日完整次留】（${y1} 队列 → ${today} 留存）`);
-console.log("  " + padE("单元", W) + padS("昨日注册", 10) + padS("前日创角", 10) + padS("昨日次留", 10)
-  + padS("次留率÷注册", 13) + padS("次留率÷创角", 13) + padS("次留成本", 10) + padS("样本", 10));
+console.log(`【前日队列次留】（${y2} 注册队列 → ${y1} 留存｜与广告后台 ${y2} 行一致）`);
+console.log("  " + padE("单元", W) + padS("队列注册", 10) + padS("队列创角", 10) + padS("队列次留", 10)
+  + padS("次留率(注册口径)", 18) + padS("次留率(创角口径)", 18) + padS("次留成本", 10) + padS("样本", 10));
 let hasY = false;
 for (const id of IDS) {
   const nm = nameOf(id);
-  const yCost2 = (byDay[y1]?.[id]?.cost || 0) / 100;
-  const yReg2 = byDay[y1]?.[id]?.mini_game_register_users || 0;
+  const yCost2 = (byDay[y2]?.[id]?.cost || 0) / 100;   // 前日队列消耗 = 次留成本分子
+  const yReg2 = byDay[y2]?.[id]?.mini_game_register_users || 0;
   const yCr2 = byDay[y2]?.[id]?.mini_game_create_role_users || 0;
   const yRet2 = byDay[y1]?.[id]?.mini_game_retention_d1 || 0;
   if (yCr2 === 0 && yRet2 === 0 && yReg2 === 0) continue;
   hasY = true;
-  const rReg = yReg2 > 0 ? yRet2 / yReg2 : null;    // 广告后台口径（÷昨日注册）
-  const rCr = yCr2 > 0 ? yRet2 / yCr2 : null;       // 权威口径（÷前日创角，错位）
-  const rtCost = yRet2 > 0 ? yCost2 / yRet2 : null; // 次留成本 = 昨日消耗 ÷ 昨日次留人数
+  const rReg = yReg2 > 0 ? yRet2 / yReg2 : null;    // 注册口径（次留人数÷队列注册人数，广告后台）
+  const rCr = yCr2 > 0 ? yRet2 / yCr2 : null;       // 创角口径（次留人数÷队列创角人数，权威）
+  const rtCost = yRet2 > 0 ? yCost2 / yRet2 : null; // 次留成本 = 队列消耗 ÷ 队列次留人数
   console.log("  " + padE(nm, W) + padS(String(yReg2), 10) + padS(String(yCr2), 10) + padS(String(yRet2), 10)
-    + padS(PCT2(rReg), 13) + padS(PCT(rCr), 13) + padS(F2(rtCost), 10)
+    + padS(PCT2(rReg), 18) + padS(PCT(rCr), 18) + padS(F2(rtCost), 10)
     + padS(yCr2 < 20 ? "样本不足" : "OK", 10));
 }
 if (!hasY) console.log("  （窗口内无数据）");
-console.log("  注：÷注册 = 昨日次留 ÷ 昨日注册（**广告后台显示的就是这个**，个位数）；");
-console.log("      ÷创角 = 昨日次留 ÷ 前日创角（权威口径，错位）；次留成本 = 昨日消耗 ÷ 昨日次留人数。");
+console.log("  注：注册口径 = 队列次留人数 ÷ 队列注册人数（**广告后台显示的就是这个**，个位数）；");
+console.log("      创角口径 = 队列次留人数 ÷ 队列创角人数（权威）；次留成本 = 队列消耗 ÷ 队列次留人数。");
 
 console.log("─".repeat(70));
 if (alerts.length) {
@@ -380,7 +380,8 @@ if (alerts.length) {
 } else {
   console.log("✅ 无异常");
 }
-console.log("注：① 次留率主列用【昨日完整】口径，两个分母并排：÷注册（同日，＝广告后台口径）｜÷创角（错位，权威）；");
+console.log("注：① 次留率主列用最新完整队列（前天注册、昨天回传），两个口径并排：注册口径（＝广告后台）｜创角口径（权威）；");
+console.log("      表内「注册/创角」是今日数据，与次留率的分母（前天队列）不是同一批人，勿交叉相除；");
 console.log("    ② 新单元 D1 未成熟会显示 0 或 —（未成熟 ≠ 真 0）；");
 console.log(`    ③ 保本线 ${BREAKEVEN} 元/创角 = 每创角充值（9 月实测 0.3523），可用 MONITOR_BREAKEVEN 覆盖；`);
 console.log("    ④ 「预算已花完」是正常状态，不算异常。");
@@ -399,21 +400,22 @@ if (JSON_OUT) {
       crRate: tReg > 0 ? tCr / tReg : null,
       crCost: tCr > 0 ? tCost / tCr : null,
       over: tCr > 0 ? tCost / tCr / BREAKEVEN : null,
-      retRateYReg: tyReg > 0 ? tyRet / tyReg : null,   // 广告后台口径（÷注册）
-      retRateY: ty2Cr > 0 ? tyRet / ty2Cr : null,      // 权威口径（÷前日创角，错位）
-      yRtCost: tyRet > 0 ? tyCost / tyRet : null,      // 昨日次留成本
+      retRateYReg: tyReg > 0 ? tyRet / tyReg : null,   // 注册口径（次留人数÷前日队列注册人数，广告后台）
+      retRateY: ty2Cr > 0 ? tyRet / ty2Cr : null,      // 创角口径（次留人数÷前日队列创角人数，权威）
+      yRtCost: tyRet > 0 ? tyCost / tyRet : null,      // 前日队列次留成本
       yCost: tyCost, yReg: tyReg, yRet: tyRet, y2Cr: ty2Cr,
       denomRatio: ty2Cr > 0 ? tyReg / ty2Cr : null,    // 注册÷创角
     },
     yesterdayRetention: IDS.map(id => {
-      const yCost = (byDay[y1]?.[id]?.cost || 0) / 100;
-      const reg = byDay[y1]?.[id]?.mini_game_register_users || 0;
+      const yCost = (byDay[y2]?.[id]?.cost || 0) / 100;  // 前日队列消耗
+      const reg = byDay[y2]?.[id]?.mini_game_register_users || 0;
       const prevCr = byDay[y2]?.[id]?.mini_game_create_role_users || 0;
       const yRet = byDay[y1]?.[id]?.mini_game_retention_d1 || 0;
       return {
-        id, name: nameOf(id), cost: yCost, reg, prevCr, yRet,
+        id, name: nameOf(id), cohortDate: y2, retDate: y1,
+        cost: yCost, reg, prevCr, yRet,
         retRateReg: reg > 0 ? yRet / reg : null,       // 广告后台口径
-        retRate: prevCr > 0 ? yRet / prevCr : null,    // 权威口径（错位）
+        retRate: prevCr > 0 ? yRet / prevCr : null,    // 权威口径（同队列）
         rtCost: yRet > 0 ? yCost / yRet : null,
       };
     }).filter(x => x.prevCr || x.yRet || x.reg),
